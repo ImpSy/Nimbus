@@ -33,7 +33,7 @@ controller events (gilrs, own thread) ─► input packets (sent immediately, no
 | H.264 profile | Main preferred via `setCodecPreferences` | Main preferred too, plus an optional High-profile offer |
 | Jitter buffer | Chromium's adaptive playout delay buffer | **none**: a frame goes to the decoder the moment it is complete; losses are repaired with NACK/RTX (TWCC feedback keeps the server's bitrate ramping, as in a browser) |
 | Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**. One frame in → one frame out, no reorder buffering |
-| Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
+| Presentation | `<video>` / canvas through the browser compositor | dedicated render thread that waits for a free screen buffer first and only then picks the newest decoded frame; selectable low latency / V-Sync / immediate presentation |
 | Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and each change is written to the data channel immediately (+16 ms heartbeat), so ~8 ms less input delay on average |
 | Packet loss | frozen until a keyframe arrives | same freeze-until-keyframe behaviour (PLI + control message), but resumes after 700 ms if the encoder uses intra refresh instead |
 | Image | bilinear scaling | optional contrast-adaptive sharpening (CAS-style) on luma |
@@ -42,9 +42,10 @@ controller events (gilrs, own thread) ─► input packets (sent immediately, no
 
 Measured against the local mock stream (Apple M1, 1080p60 at 14 Mb/s, release
 build): about 2 ms VideoToolbox decode with zero-copy rendering,
-15–30 ms from the first packet of a frame to on-screen depending on vsync
-phase, and a steady 60 fps with no dropped frames after startup. The stats
-overlay (F1) shows the live breakdown (network/queue + decode + render).
+roughly 8–20 ms from the first packet of a frame to handing it to the display
+(in a window, depending on vsync phase; the display's own delay comes on top),
+at a steady 60 fps. The stats overlay (F1) shows the live breakdown
+(network/queue + decode + render).
 
 ## Features
 
@@ -56,9 +57,10 @@ overlay (F1) shows the live breakdown (network/queue + decode + render).
   with artwork, search, "jump back in" row, queue / wait-time display.
 * Fully **controller-driven UI**: D-pad / stick to move, A select, B back, LB/RB
   to switch tabs, Y to refresh. Big targets, no combo boxes.
-* In-stream menu (**View + Menu**, or Esc): resume, **Xbox button** (the
-  Steam Deck has no usable guide button), stats, fullscreen, request keyframe,
-  disconnect.
+* In-stream menu (**View + Menu**, or Esc), a side panel over the blurred game:
+  resume, **Xbox button** (the Steam Deck has no usable guide button), stats,
+  fullscreen, refresh a broken picture (asks for a new keyframe), **sharpening
+  adjusted live on the game**, disconnect.
 * Keyboard fallback when no controller is connected (Greenlight layout:
   Enter=A, Backspace=B, X, Y, arrows=D-pad, WASD=left stick, `[`/`]`=bumpers,
   `-`/`=`=triggers, M=Menu, V=View, N=Nexus).
@@ -173,7 +175,7 @@ crates/xcloud   protocol library (no UI): auth, GSSV API, catalog, WebRTC sessio
 crates/media    H.264 decoding (VideoToolbox + zero-copy Metal on Mac, FFmpeg/VA-API
                 on the Deck) and pure-Rust Opus decoding
 crates/nimbus   the app: winit window, gilrs controllers, cpal audio, wgpu renderer,
-                egui UI
+                egui UI (Inter typeface, SIL Open Font License, in assets/fonts)
 packaging/      macOS .app / DMG / release scripts, Linux/Steam Deck Docker build (Dockerfile,
                 build.sh, e2e.sh, docker-run.sh)
 ```

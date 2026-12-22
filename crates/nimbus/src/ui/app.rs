@@ -82,7 +82,6 @@ pub enum LoginState {
 }
 
 pub struct Connecting {
-    pub name: String,
     pub status: String,
     pub started: Instant,
     pub wait_seconds: Option<i64>,
@@ -114,7 +113,7 @@ pub enum StreamTarget {
 }
 
 impl StreamTarget {
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         match self {
             StreamTarget::Home { name, .. } | StreamTarget::Cloud { name, .. } => name,
         }
@@ -123,7 +122,7 @@ impl StreamTarget {
 
 pub struct ActiveStream {
     pub id: u64,
-    pub name: String,
+    pub target: StreamTarget,
     pub session: Option<StreamSession>,
     task: Option<tokio::task::JoinHandle<()>>,
     created: Arc<Mutex<Option<(GssvApi, SessionInfo)>>>,
@@ -659,7 +658,7 @@ impl App {
 
         self.stream = Some(ActiveStream {
             id,
-            name: target.name().to_owned(),
+            target,
             session: None,
             task: Some(task),
             created,
@@ -682,7 +681,6 @@ impl App {
             title_info: None,
         });
         self.screen = Screen::Connecting(Connecting {
-            name: target.name().to_owned(),
             status: "Requesting a session…".into(),
             started: Instant::now(),
             wait_seconds: None,
@@ -767,15 +765,21 @@ impl App {
         s.video.as_ref()?.mailbox.take()
     }
 
+    /// Called when a picture has been handed to the GPU.
+    pub fn on_uploaded(&mut self) {
+        if let Some(s) = self.stream.as_mut()
+            && s.first_frame.is_none()
+        {
+            s.first_frame = Some(Instant::now());
+            let _ = self.main_tx.send(MainMsg::ShowCursor(s.menu_open));
+        }
+    }
+
     /// Called after a picture has been presented.
     pub fn on_presented(&mut self, pic: &DecodedPicture, presented: Instant) {
         let Some(s) = self.stream.as_mut() else {
             return;
         };
-        if s.first_frame.is_none() {
-            s.first_frame = Some(presented);
-            let _ = self.main_tx.send(MainMsg::ShowCursor(false));
-        }
         s.present_times.push_back(presented);
         while s
             .present_times
@@ -849,6 +853,8 @@ impl App {
             }
             (Screen::Home, NavAction::Secondary) => {
                 self.refresh_all();
+                // What had focus is about to be replaced.
+                self.request_focus_reset = true;
                 true
             }
             (Screen::Connecting(_), NavAction::Back) => {
@@ -872,7 +878,7 @@ impl App {
         }
         self.poll_stream();
         if let Some((_, t)) = &self.toast
-            && t.elapsed() > Duration::from_secs(6)
+            && t.elapsed() > crate::ui::views::TOAST_TIME
         {
             self.toast = None;
         }

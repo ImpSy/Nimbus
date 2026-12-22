@@ -9,6 +9,7 @@ pub mod app;
 pub mod images;
 pub mod style;
 pub mod views;
+pub mod widgets;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +18,6 @@ use crossbeam_channel::{Receiver, bounded, select};
 use egui::{Event, FocusDirection, Key, Modifiers, MouseWheelSource, TouchPhase};
 
 use self::app::App;
-use crate::pipeline::DecodedPicture;
 use crate::render::Renderer;
 use crate::settings::{Paths, Settings};
 use crate::shared::{MainMsg, MainTx, NavAction, Shared, UiInput, UiMsg};
@@ -109,12 +109,6 @@ fn apply_nav(app: &mut App, nav: NavAction, events: &mut Vec<Event>) {
     }
 }
 
-fn timeout_hint(next: &mut Option<Instant>, at: Instant) {
-    if next.is_none_or(|n| n > at) {
-        *next = Some(at);
-    }
-}
-
 pub fn run(init: UiInit) -> anyhow::Result<()> {
     let mut renderer = Renderer::new(
         &init.instance,
@@ -147,7 +141,6 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
     let mut modifiers = Modifiers::default();
     let mut navs: Vec<NavAction> = Vec::new();
     let mut next_repaint: Option<Instant> = Some(Instant::now());
-    let mut pending_pic: Option<DecodedPicture> = None;
     let mut text_input_active = false;
     let mut present_pref = app.settings.present;
     // Debug automation: NIMBUS_SCREENSHOT=<path>[,<seconds>] saves a PNG of the
@@ -190,6 +183,12 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             .unwrap_or(Duration::from_secs(1));
         if app.stream.is_some() {
             timeout = timeout.min(Duration::from_millis(20));
+        }
+        // The debug automation below has its own schedule.
+        let nav_at = (!test_nav.is_empty()).then_some(test_nav_at);
+        let shot_at = screenshot.as_ref().map(|(_, at)| *at);
+        for at in [nav_at, shot_at, exit_at].into_iter().flatten() {
+            timeout = timeout.min(at.saturating_duration_since(now));
         }
 
         let mut woke = false;
@@ -240,31 +239,23 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             }
         }
 
-        if !test_nav.is_empty() {
-            if Instant::now() >= test_nav_at {
-                if let Some(n) = test_nav.pop_front() {
-                    // "wait" (mapped to Secondary) is a pause in the script.
-                    if n != NavAction::Secondary {
-                        tracing::info!(?n, "test nav");
-                        navs.push(n);
-                    }
-                }
-                test_nav_at = Instant::now() + Duration::from_millis(400);
+        if Instant::now() >= test_nav_at
+            && let Some(n) = test_nav.pop_front()
+        {
+            // "wait" (mapped to Secondary) is a pause in the script.
+            if n != NavAction::Secondary {
+                tracing::info!(?n, "test nav");
+                navs.push(n);
             }
-            timeout_hint(&mut next_repaint, test_nav_at);
+            test_nav_at = Instant::now() + Duration::from_millis(400);
         }
         app.update(&ctx);
         if app.quit || exit_at.is_some_and(|t| Instant::now() >= t) {
             break;
         }
-        if let Some((path, at)) = &screenshot {
-            if Instant::now() >= *at {
-                renderer.request_screenshot(path.clone());
-                screenshot = None;
-                woke = true;
-            } else {
-                timeout_hint(&mut next_repaint, *at);
-            }
+        if let Some((path, _)) = screenshot.take_if(|(_, at)| Instant::now() >= *at) {
+            renderer.request_screenshot(path);
+            woke = true;
         }
         if app.settings.present != present_pref {
             present_pref = app.settings.present;
@@ -273,17 +264,24 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
                 format!("{} · {:?}", renderer.adapter_name, renderer.present_mode());
         }
 
-        if let Some(pic) = app.take_picture() {
-            renderer.upload(&pic.frame, app.settings.sharpness);
-            pending_pic = Some(pic);
-        } else if !app.is_streaming() && renderer.has_video() {
+        if !app.is_streaming() && renderer.has_video() {
             renderer.clear_video();
         }
         renderer.set_sharpness(app.settings.sharpness);
 
         let due = next_repaint.is_some_and(|t| Instant::now() >= t);
-        if !(woke || due || pending_pic.is_some() || !events.is_empty() || !navs.is_empty()) {
+        if !(woke || due || !events.is_empty() || !navs.is_empty()) {
             continue;
+        }
+
+        // Buffer first, then the newest picture there is by now. The other
+        // way round the picture would age while waiting for the display, and
+        // the next one behind it.
+        renderer.acquire();
+        let picture = app.take_picture();
+        if let Some(pic) = &picture {
+            renderer.upload(&pic.frame, app.settings.sharpness);
+            app.on_uploaded();
         }
 
         for nav in navs.drain(..) {
@@ -334,16 +332,22 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             .get(&egui::ViewportId::ROOT)
             .map(|v| v.repaint_delay)
             .unwrap_or(Duration::MAX);
-        next_repaint = (delay < Duration::from_secs(3600)).then(|| Instant::now() + delay);
-
         let ppp = output.pixels_per_point;
         let draw_video = app.is_streaming();
-        if let Some(info) = renderer.render(draw_video, &ctx, output, ppp)
-            && let Some(pic) = pending_pic.take()
-        {
-            app.on_presented(&pic, info.presented_at);
+        let fifo = renderer.present_mode() == wgpu::PresentMode::Fifo;
+        let info = renderer.render(draw_video, &ctx, output, ppp);
+        // Animations ask for the next frame right away and rely on the
+        // display to set the pace. When it doesn't (no vsync, hidden window)
+        // don't spin.
+        let delay = if fifo && info.is_some() {
+            delay
+        } else {
+            delay.max(Duration::from_millis(8))
+        };
+        next_repaint = (delay < Duration::from_secs(3600)).then(|| Instant::now() + delay);
+        if let (Some(info), Some(pic)) = (info, &picture) {
+            app.on_presented(pic, info.presented_at);
         }
-        pending_pic = None;
     }
 
     tracing::info!("UI thread shutting down");

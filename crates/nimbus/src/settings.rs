@@ -22,9 +22,17 @@ impl PresentPref {
     pub const ALL: [PresentPref; 3] = [Self::LowLatency, Self::VSync, Self::Immediate];
     pub fn label(self) -> &'static str {
         match self {
-            Self::LowLatency => "Low latency (mailbox)",
+            Self::LowLatency => "Low latency",
             Self::VSync => "V-Sync",
-            Self::Immediate => "Immediate (may tear)",
+            Self::Immediate => "Immediate",
+        }
+    }
+    /// What it means for the picture, in a few words.
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::LowLatency => "Newest frame first, without tearing.",
+            Self::VSync => "Smoothest motion, up to a frame later.",
+            Self::Immediate => "No waiting at all, the picture may tear.",
         }
     }
 }
