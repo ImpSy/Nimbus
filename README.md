@@ -79,9 +79,9 @@ mise install        # Rust + test-media tools
 mise run app        # build & run Nimbus
 ```
 
-The only prerequisite on the Mac is the Xcode Command Line Tools
-(`xcode-select --install`). The app only links system frameworks, so it is
-self-contained.
+The only prerequisites on the Mac are mise 2026.9.2 or newer and the Xcode
+Command Line Tools (`xcode-select --install`). The app only links system
+frameworks, so it is self-contained.
 
 `mise tasks` lists everything:
 
@@ -101,6 +101,13 @@ self-contained.
 | `mise run ffmpeg` / `setup` | Steam Deck build only: static FFmpeg (H.264 + VA-API); a no-op on macOS |
 
 Plain `cargo …` commands work too inside a mise-activated shell.
+
+On macOS, mise runs `cargo` through [Mr Boxington](https://mr-boxington.jdx.dev)
+(`mbx`), so crates compiled in one git worktree are reused in the others.
+Shells, editors and agents without mise activated get rustup's plain `cargo`,
+which skips the cache: use `mise run …` or `mise exec -- cargo …` there.
+`mbx cache stats` shows what the cache holds (`~/Library/Caches/mbx`), `mbx gc`
+trims it.
 
 ### Steam Deck
 
