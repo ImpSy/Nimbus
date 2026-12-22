@@ -1,5 +1,7 @@
 //! wgpu renderer: video plane (YUV → RGB + sharpening) and egui on top.
 
+pub mod glass;
+
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -58,6 +60,10 @@ pub struct Renderer {
     video_params: VideoParams,
 
     egui: egui_wgpu::Renderer,
+    glass: glass::Glass,
+    acquired: Option<wgpu::SurfaceTexture>,
+    /// The surface wants a new swapchain once the current frame is out.
+    reconfigure: bool,
     screenshot: Option<std::path::PathBuf>,
     #[cfg(target_os = "macos")]
     metal_cache: Option<nimbus_media::video::videotoolbox::MetalTextureCache>,
@@ -247,10 +253,12 @@ impl Renderer {
             egui_wgpu::RendererOptions {
                 msaa_samples: 1,
                 depth_stencil_format: None,
-                dithering: false,
+                dithering: true,
                 predictable_texture_filtering: false,
             },
         );
+
+        let glass = glass::Glass::new(&device, format);
 
         #[cfg(target_os = "macos")]
         let metal_cache = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.and_then(|hal| {
@@ -283,6 +291,9 @@ impl Renderer {
             #[cfg(target_os = "macos")]
             pool: Default::default(),
             egui,
+            glass,
+            acquired: None,
+            reconfigure: false,
             screenshot: None,
         })
     }
@@ -627,7 +638,55 @@ impl Renderer {
         }
     }
 
-    /// Render one frame. Returns `None` when the surface wasn't available.
+    /// Get the buffer for the next frame, waiting for the display if it still
+    /// holds them all. Do this *before* choosing what to draw: with V-Sync the
+    /// wait can take a whole refresh, and anything picked earlier is stale by
+    /// then. No buffer is available while the window is hidden.
+    pub fn acquire(&mut self) {
+        if self.acquired.is_some() {
+            return;
+        }
+        self.acquired = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                self.reconfigure = true;
+                Some(t)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                tracing::debug!("surface outdated/lost, reconfiguring");
+                self.surface.configure(&self.device, &self.config);
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                tracing::trace!("surface occluded");
+                None
+            }
+            other => {
+                tracing::debug!(
+                    timeout = matches!(other, wgpu::CurrentSurfaceTexture::Timeout),
+                    "no surface texture"
+                );
+                None
+            }
+        };
+    }
+
+    /// Draw the current picture, letterboxed into a target of the given size.
+    fn draw_video(&self, pass: &mut wgpu::RenderPass<'_>, (sw, sh): (u32, u32)) {
+        let Some(v) = &self.video else { return };
+        let (sw, sh) = (sw as f32, sh as f32);
+        let scale = (sw / v.width as f32).min(sh / v.height as f32);
+        let (w, h) = (v.width as f32 * scale, v.height as f32 * scale);
+        let (x, y) = ((sw - w) / 2.0, (sh - h) / 2.0);
+        pass.set_viewport(x.floor(), y.floor(), w.round(), h.round(), 0.0, 1.0);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &v.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        pass.set_viewport(0.0, 0.0, sw, sh, 0.0, 1.0);
+    }
+
+    /// Render one frame into the buffer from [`Self::acquire`]. Returns `None`
+    /// when there was none.
     pub fn render(
         &mut self,
         draw_video: bool,
@@ -658,29 +717,7 @@ impl Renderer {
     ) -> Option<FrameInfo> {
         // When the window is hidden we normally skip rendering entirely; a
         // pending screenshot is rendered offscreen instead.
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                self.surface.configure(&self.device, &self.config);
-                Some(t)
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                tracing::debug!("surface outdated/lost, reconfiguring");
-                self.surface.configure(&self.device, &self.config);
-                None
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                tracing::trace!("surface occluded");
-                None
-            }
-            other => {
-                tracing::debug!(
-                    timeout = matches!(other, wgpu::CurrentSurfaceTexture::Timeout),
-                    "no surface texture"
-                );
-                None
-            }
-        };
+        let frame = self.acquired.take();
         let offscreen = match (&frame, &self.screenshot) {
             (None, Some(_)) => Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("offscreen"),
@@ -716,6 +753,18 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+        // The only paint callbacks in the UI are frosted-glass panels.
+        let has_glass = primitives
+            .iter()
+            .any(|p| matches!(p.primitive, egui::epaint::Primitive::Callback(_)));
+        if has_glass {
+            let points = |px: u32| (px as f32 / pixels_per_point).round() as u32;
+            self.glass.begin_frame(
+                &self.device,
+                &mut self.egui.callback_resources,
+                (points(self.config.width), points(self.config.height)),
+            );
+        }
         let extra = self.egui.update_buffers(
             &self.device,
             &self.queue,
@@ -723,6 +772,14 @@ impl Renderer {
             &primitives,
             &screen,
         );
+
+        if has_glass {
+            self.glass.backdrop(&mut encoder, |pass, size| {
+                if draw_video {
+                    self.draw_video(pass, size);
+                }
+            });
+        }
 
         {
             let mut pass = encoder
@@ -744,16 +801,8 @@ impl Renderer {
                 })
                 .forget_lifetime();
 
-            if draw_video && let Some(v) = &self.video {
-                let (sw, sh) = (self.config.width as f32, self.config.height as f32);
-                let scale = (sw / v.width as f32).min(sh / v.height as f32);
-                let (w, h) = (v.width as f32 * scale, v.height as f32 * scale);
-                let (x, y) = ((sw - w) / 2.0, (sh - h) / 2.0);
-                pass.set_viewport(x.floor(), y.floor(), w.round(), h.round(), 0.0, 1.0);
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &v.bind_group, &[]);
-                pass.draw(0..3, 0..1);
-                pass.set_viewport(0.0, 0.0, sw, sh, 0.0, 1.0);
+            if draw_video {
+                self.draw_video(&mut pass, (self.config.width, self.config.height));
             }
 
             self.egui.render(&mut pass, &primitives, &screen);
@@ -768,6 +817,9 @@ impl Renderer {
         let presented = frame.is_some();
         if let Some(frame) = frame {
             self.queue.present(frame);
+        }
+        if std::mem::take(&mut self.reconfigure) {
+            self.surface.configure(&self.device, &self.config);
         }
         let presented_at = Instant::now();
         if let Some(((buf, bpr), path)) = shot {
