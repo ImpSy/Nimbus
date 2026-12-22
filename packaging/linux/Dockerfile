@@ -19,7 +19,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # mise manages Rust and the test-media tools exactly like on a developer machine.
-RUN curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh
+# Pinned so that raising it here (at least to mise.toml's min_version) also
+# rebuilds existing images.
+RUN curl -fsSL https://mise.run | MISE_VERSION=v2026.12.15 MISE_INSTALL_PATH=/usr/local/bin/mise sh
 ENV MISE_YES=1 \
     MISE_TRUSTED_CONFIG_PATHS=/src \
     MISE_EXPERIMENTAL=1 \

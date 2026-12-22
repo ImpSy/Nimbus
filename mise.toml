@@ -8,12 +8,23 @@
 # Only Xcode Command Line Tools are assumed on macOS. Supported targets:
 # Apple Silicon Macs and the Steam Deck (x86_64 Linux).
 
+# First release with Rust's `mr_boxington` option (see [tools]).
+min_version = "2026.9.2"
+
 [settings]
 # `[hooks]` below are an experimental mise feature.
 experimental = true
 
 [tools]
-rust = { version = "1.100.0", components = "clippy,rustfmt" }
+# On macOS, cargo runs through Mr Boxington (mbx), which shares compiled crates
+# between worktrees: https://mise.jdx.dev/lang/rust.html. The Deck container
+# keeps plain cargo (its build volume is already shared), hence one entry per
+# OS: bump both versions together.
+rust = [
+  { version = "1.100.0", components = "clippy,rustfmt", os = ["macos"], mr_boxington = true },
+  { version = "1.100.0", components = "clippy,rustfmt", os = ["linux"] },
+]
+mr-boxington = { version = "2.5.1", os = ["macos"] }
 # FFmpeg *command line* (prebuilt, libx264 + libopus): only used to generate
 # the mock server's test media. The app itself doesn't use FFmpeg on macOS.
 "github:eugeneware/ffmpeg-static" = { version = "b6.1.1", bin = "ffmpeg", platforms = { macos-arm64 = { asset_pattern = "ffmpeg-darwin-arm64.gz" }, linux-x64 = { asset_pattern = "ffmpeg-linux-x64.gz" } } }
@@ -27,6 +38,10 @@ FFMPEG_DIR = "{{config_root}}/.deps/ffmpeg-{{os()}}-{{arch()}}"
 # Set for every build (not just bundling) so switching tasks doesn't
 # invalidate the build cache.
 RUSTFLAGS = "--remap-path-prefix={{env.HOME}}=~"
+# Keep target/ a real directory. By default mbx makes it a symlink into its
+# cache, which the Deck container can't see and which dangles after a cleanup;
+# target/ also holds our bundles, DMGs and mock media.
+MBX_TARGET_VIEWS = "0"
 
 [hooks]
 # `mise install` also prepares native dependencies (a no-op on macOS).
